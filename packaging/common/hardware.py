@@ -152,6 +152,32 @@ def amd_microcode(proc=Path('/proc')):
     return f'amd-ucode/microcode_amd_fam{family:02x}h.bin' if family >= 0x15 else 'amd-ucode/microcode_amd.bin'
 
 
+def firmware_owners(root):
+    # The installed package that provides each /lib/firmware file, from Portage's records.
+    owners = {}
+    for contents in sorted((root / 'var/db/pkg').glob('*/*/CONTENTS')):
+        package = f'{contents.parent.parent.name}/{contents.parent.name}'
+        for line in text(contents).splitlines():
+            kind, _, rest = line.partition(' ')
+            if kind in ('obj', 'sym') and rest.startswith('/lib/firmware/'):
+                path = rest.split(' -> ')[0] if kind == 'sym' else rest.rsplit(' ', 2)[0]
+                owners[path[len('/lib/firmware/'):]] = package
+    return owners
+
+
+def kernel_firmware(config, root=Path('/')):
+    # A custom kernel embeds its CONFIG_EXTRA_FIRMWARE files at build time and stops on a
+    # missing one. Those that no other installed package provides (intel-microcode and
+    # wireless-regdb do) are linux-firmware's, so its list must keep them.
+    settings = dict(re.findall(r'^CONFIG_(EXTRA_FIRMWARE(?:_DIR)?)="(.*)"$', text(config), re.M))
+    if settings.get('EXTRA_FIRMWARE_DIR', '/lib/firmware').rstrip('/') != '/lib/firmware':
+        return []
+    entries = list(dict.fromkeys(settings.get('EXTRA_FIRMWARE', '').split()))
+    owners = firmware_owners(root) if entries else {}
+    return [entry for entry in entries
+            if owners.get(entry, 'sys-kernel/linux-firmware-').startswith('sys-kernel/linux-firmware-')]
+
+
 def choose_firmware(plan, root, read, interactive, base=Path('/lib/firmware'), **detection):
     # The chosen list gets the plain name, so it applies to every linux-firmware version.
     lists = saved_firmware_lists(root) if root is not None else {}
@@ -377,16 +403,20 @@ def render(plan, destination, templates):
         # The chosen firmware list has the plain name, so it applies to every version.
         firmware = destination / stage / 'savedconfig/sys-kernel/linux-firmware'
         if stage == 'minimal' and plan.get('firmware_list') is not None and plan.get('firmware_owner') != 'user':
+            embedded = [entry for entry in plan.get('kernel_firmware', []) if entry not in plan['firmware_list']]
             firmware.parent.mkdir(parents=True, exist_ok=True)
             firmware.write_text('# Firmware to install; linux-firmware leaves out every other file.\n'
-                                + ''.join(f'{entry}\n' for entry in plan['firmware_list']))
+                                + ''.join(f'{entry}\n' for entry in plan['firmware_list'])
+                                + ('# Embedded in the custom kernel (CONFIG_EXTRA_FIRMWARE):\n' if embedded else '')
+                                + ''.join(f'{entry}\n' for entry in embedded))
         elif stage == 'minimal':
             firmware.unlink(missing_ok=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('probe', 'select', 'firmware', 'refresh-displays', 'field', 'render', 'template'))
+    parser.add_argument('action', choices=('probe', 'select', 'firmware', 'refresh-displays', 'kernel-firmware', 'field',
+                                           'render', 'template'))
     parser.add_argument('--plan', type=Path)
     parser.add_argument('--graphics', default='')
     parser.add_argument('--non-interactive', action='store_true')
@@ -396,6 +426,7 @@ def main():
     parser.add_argument('--template', type=Path)
     parser.add_argument('--templates', type=Path)
     parser.add_argument('--no-graphics', action='store_true')
+    parser.add_argument('--kernel-config', type=Path)
     args = parser.parse_args()
     if args.action in ('probe', 'select', 'firmware'):
         def answer(message):
@@ -425,6 +456,13 @@ def main():
         current = probe()
         for key in ('outputs', 'backlights', 'machine', 'pointers'):
             plan[key] = current[key]
+        print(json.dumps(plan, sort_keys=True, indent=2))
+    elif args.action == 'kernel-firmware':
+        # Recorded once, when the installer builds the approved custom kernel, so later
+        # kernel changes do not alter the deployed list.
+        if args.kernel_config is None:
+            raise ValueError('kernel-firmware needs --kernel-config')
+        plan['kernel_firmware'] = kernel_firmware(args.kernel_config)
         print(json.dumps(plan, sort_keys=True, indent=2))
     elif args.action == 'render':
         render(plan, args.destination, args.templates)

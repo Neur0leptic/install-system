@@ -3744,6 +3744,7 @@ phase_kernel() {
     fi
     validate_kernel_config_stage || die "kernel config changed; resume at the manual kernel-config stage"
     kernel_dir="$(selected_kernel_directory)" || die "no selected kernel source tree"
+    prepare_kernel_firmware "$kernel_dir" || return 0
     before="$(kernel_config_identity "$kernel_dir")"
     makeopts="$(portageq envvar MAKEOPTS)"
     read -r -a make_options <<<"$makeopts"
@@ -3763,6 +3764,44 @@ phase_kernel() {
     install -m 0600 "$kernel_dir/arch/x86/boot/bzImage" /var/lib/install-system/bzImage
     sha256sum /var/lib/install-system/bzImage > /var/lib/install-system/bzImage.sha256
     printf '%s\n' "$before" | write_file /var/lib/install-system/kernel-build.inputs 0600
+}
+
+kernel_missing_firmware() { # KERNEL_DIR: CONFIG_EXTRA_FIRMWARE files the build cannot read
+    local config="$1/.config" list dir entry
+    local -a entries=()
+    list="$(sed -n 's/^CONFIG_EXTRA_FIRMWARE="\(.*\)"$/\1/p' "$config")"
+    read -r -a entries <<<"$list"
+    ((${#entries[@]})) || return 0
+    dir="$(sed -n 's/^CONFIG_EXTRA_FIRMWARE_DIR="\(.*\)"$/\1/p' "$config")"
+    dir="${dir:-/lib/firmware}"
+    [[ "$dir" == /* ]] || dir="$1/$dir"
+    # The kernel's own check: each file must exist and be nonempty.
+    for entry in "${entries[@]}"; do
+        [[ -s "$dir/$entry" ]] || printf '%s ' "$entry"
+    done
+}
+
+prepare_kernel_firmware() { # KERNEL_DIR: false after asking to provide missing firmware
+    local root temporary cpv missing
+    # The plan records the linux-firmware files the approved config embeds; a list the
+    # installer chose then keeps them and is rebuilt. A list the user wrote stays as it is.
+    if [[ "$(hardware_field firmware_owner 2>/dev/null || true)" != user ]] && firmware_list_managed; then
+        root="$(hardware_root)"
+        temporary="$(mktemp "$root/.inventory.XXXXXX")"
+        hardware_tool kernel-firmware --plan "$root/inventory.json" --kernel-config "$1/.config" >"$temporary" ||
+            { rm -f -- "$temporary"; die "cannot read the firmware the kernel config embeds"; }
+        mv -T "$temporary" "$root/inventory.json"
+        HARDWARE_RENDERED=0
+        deploy_policy_layer hardware/auto/minimal
+        cpv="$(portageq match / sys-kernel/linux-firmware | tail -n 1)"
+        if [[ -n "$cpv" ]] && firmware_list_outdated; then
+            rebuild_firmware_from_list "$cpv"
+        fi
+    fi
+    missing="$(kernel_missing_firmware "$1")"
+    [[ -n "$missing" ]] || return 0
+    request_wait "the kernel config embeds firmware that is missing: ${missing% }; add linux-firmware's files to /etc/portage/savedconfig/sys-kernel/linux-firmware and rebuild it, or install the package that provides them, then continue"
+    return 1
 }
 
 kernel_modules_installed() {
